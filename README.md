@@ -161,6 +161,40 @@ let _ok = pow.verify_session_token(&session.token, b"203.0.113.10", Some(Difficu
 | `POW_TRUST_PROXY_HEADERS` | `false` | Enable **only** behind a trusted reverse proxy that sets `X-Real-IP` / appends `X-Forwarded-For`. |
 | `POW_COOKIE_SECURE` | `true` in prod, `false` in dev | Adds `; Secure` to `pow_session` cookies. |
 
+## Live Attack Harness
+
+`bench-vs-go/attacker` is a self-contained Go load/attack generator that drives the real HTTP surface
+(including SHA-256 solving) and spoofs client IPs through `X-Real-IP`:
+
+```bash
+cd bench-vs-go && go build -o /tmp/pow-attack ./attacker
+
+# server must trust proxy headers so each simulated bot gets its own identity
+POW_TRUST_PROXY_HEADERS=true ./target/release/pow-server &
+
+/tmp/pow-attack -mode blind      -workers 128 -duration 10s   # /api/protected with no PoW
+/tmp/pow-attack -mode challenge  -workers 96  -duration 10s   # /challenge from rotating IPs
+/tmp/pow-attack -mode ratelimit  -workers 32  -duration 10s   # one IP, measures burst + 5 req/s refill
+/tmp/pow-attack -mode solve      -workers 64  -duration 30s   # challenge -> solve -> /api/protected
+/tmp/pow-attack -mode prepared   -n 5000 -workers 48          # pre-solved wave, isolates verify capacity
+/tmp/pow-attack -mode session    -workers 128 -duration 10s   # one session PoW -> /api/web flood
+/tmp/pow-attack -mode replay     -n 10                        # reuse one solution
+/tmp/pow-attack -mode cross                                   # wrong IP / wrong route checks
+```
+
+Measured on a 12-vCPU Linux box with client and server sharing the same CPU (so these are conservative):
+
+| Scenario | Throughput | Notes |
+|---|---:|---|
+| Unsolved flood on `/api/protected` | **~324k req/s** | all 403, ~3 server cores, ~10 µs CPU/request |
+| `/challenge` flood, rotating IPs | **~211k req/s** | adaptive difficulty stepped 16 → 22 bits |
+| `/challenge`, single IP | **70 accepted / 10 s** | burst 20 + 5 req/s refill, rest instant 429 |
+| Full challenge → solve → verify | **~200 req/s per client node** | CPU-bound in the *client*, server used 0.34 s CPU / 10 s |
+| Pre-solved wave (5000 distinct PoW) | **~173k req/s** | server verify 1.0 µs avg, 5 000 × 200 OK in 29 ms |
+| `/api/web` with one session PoW | **~314k req/s** | 3.16M requests from a single solved challenge |
+| Replay one solution ×10 | **1 × 200, 9 × 403** | atomic nonce commit |
+| Cross-IP / cross-route solution | **403** | context binding inside the MAC |
+
 ## Threat Model & Layered DDoS Defense
 
 Proof-of-Work is an **L7 application-layer barrier**, not a standalone network DDoS shield:
