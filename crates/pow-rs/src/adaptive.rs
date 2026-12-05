@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -5,6 +6,28 @@ use parking_lot::Mutex;
 use crate::protocol::Difficulty;
 
 const HISTORY_SLOTS: usize = 64;
+const COUNTER_STRIPES: usize = 16;
+const SYNC_INTERVAL_MS: u64 = 50;
+
+#[repr(align(64))]
+struct PaddedAtomicU64(AtomicU64);
+
+impl PaddedAtomicU64 {
+    const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+}
+
+static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_STRIPE: usize = NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) & (COUNTER_STRIPES - 1);
+}
+
+#[inline(always)]
+fn stripe_index() -> usize {
+    THREAD_STRIPE.with(|&idx| idx)
+}
 
 /// Configuration for [`AdaptiveDifficulty`].
 #[derive(Debug, Clone, Copy)]
@@ -53,7 +76,6 @@ struct IssuedSlot {
 }
 
 struct Inner {
-    origin: Instant,
     window_index: u64,
     prev_count: u64,
     curr_count: u64,
@@ -62,17 +84,19 @@ struct Inner {
     issued_history: [IssuedSlot; HISTORY_SLOTS],
 }
 
-/// Zero-allocation adaptive difficulty controller.
+/// Lock-free hot-path, zero-allocation adaptive difficulty controller.
 ///
-/// Uses a two-bucket sliding window counter to estimate live challenge request rate (RPS)
-/// and scales required leading zero bits logarithmically (`+1 bit` per `2×` traffic above
-/// `threshold_rps`), bounded within `base_bits..=max_bits`.
-///
-/// Also computes [`AdaptiveDifficulty::min_accepted_bits`] over the configured `grace_period`
-/// (typically equal to the server's challenge `timelimit`), preventing legitimate in-flight
-/// clients from failing during a sudden step-up while strictly preventing difficulty downgrade.
+/// On the hot path (`record_and_issue` / `min_accepted_difficulty`), requests increment a
+/// cache-line-padded thread-local atomic stripe and read cached atomic difficulty values
+/// with zero mutex contention. At most once every 50 ms, a single thread drains the stripes
+/// via `try_lock` to update the two-bucket sliding window and grace-period history ring.
 pub struct AdaptiveDifficulty {
     cfg: AdaptiveConfig,
+    origin: Instant,
+    stripes: [PaddedAtomicU64; COUNTER_STRIPES],
+    cached_current_bits: AtomicU8,
+    cached_min_accepted_bits: AtomicU8,
+    last_sync_ms: AtomicU64,
     inner: Mutex<Inner>,
 }
 
@@ -86,8 +110,12 @@ impl AdaptiveDifficulty {
         }
         Self {
             cfg,
+            origin: Instant::now(),
+            stripes: [const { PaddedAtomicU64::new() }; COUNTER_STRIPES],
+            cached_current_bits: AtomicU8::new(cfg.base_bits),
+            cached_min_accepted_bits: AtomicU8::new(cfg.base_bits),
+            last_sync_ms: AtomicU64::new(0),
             inner: Mutex::new(Inner {
-                origin: Instant::now(),
                 window_index: 0,
                 prev_count: 0,
                 curr_count: 0,
@@ -108,67 +136,84 @@ impl AdaptiveDifficulty {
         Difficulty::bits(self.cfg.max_bits).expect("max_bits >= 1")
     }
 
-    /// Records an incoming challenge request, updates the sliding-window load estimate,
-    /// and returns the [`Difficulty`] the server should issue for this request.
+    /// Records an incoming challenge request on the lock-free hot path and returns the
+    /// [`Difficulty`] the server should issue for this request.
+    #[inline]
     pub fn record_and_issue(&self) -> Difficulty {
-        self.record_and_issue_at(Instant::now())
+        let count = self.stripes[stripe_index()]
+            .0
+            .fetch_add(1, Ordering::Relaxed);
+        // Periodically refresh the sliding window without blocking other workers.
+        if (count & 31) == 0 {
+            self.maybe_sync_now();
+        }
+        let bits = self.cached_current_bits.load(Ordering::Relaxed);
+        Difficulty::bits(bits).expect("bits >= 1")
     }
 
     /// Deterministic clock variant of [`Self::record_and_issue`] (useful for tests).
     pub fn record_and_issue_at(&self, now: Instant) -> Difficulty {
         let mut inner = self.inner.lock();
-        let elapsed = now.saturating_duration_since(inner.origin);
+        let drained = self.drain_stripes();
+        let elapsed = now.saturating_duration_since(self.origin);
         self.advance_window(&mut inner, elapsed);
-        inner.curr_count = inner.curr_count.saturating_add(1);
+        inner.curr_count = inner.curr_count.saturating_add(drained).saturating_add(1);
 
         let rps = self.estimate_rps_locked(&inner, elapsed);
         let bits = self.bits_for_rps(rps);
+        self.record_issued_locked(&mut inner, elapsed, bits);
+        let min_bits = self.min_accepted_locked(&inner, elapsed, bits);
 
-        // Record the issued difficulty into the 1-second ring buffer (1-indexed sec to distinguish empty=0).
-        let sec_key = elapsed.as_secs().saturating_add(1);
-        let slot_idx = (sec_key as usize) % HISTORY_SLOTS;
-        let slot = &mut inner.issued_history[slot_idx];
-        if slot.sec == sec_key {
-            slot.min_bits = slot.min_bits.min(bits);
-        } else {
-            slot.sec = sec_key;
-            slot.min_bits = bits;
-        }
-
+        self.cached_current_bits.store(bits, Ordering::Relaxed);
+        self.cached_min_accepted_bits
+            .store(min_bits, Ordering::Relaxed);
         Difficulty::bits(bits).expect("bits >= 1")
     }
 
     /// Returns the currently computed difficulty without incrementing the load counter.
+    #[inline]
     pub fn current_difficulty(&self) -> Difficulty {
-        self.current_difficulty_at(Instant::now())
+        self.maybe_sync_now();
+        let bits = self.cached_current_bits.load(Ordering::Relaxed);
+        Difficulty::bits(bits).expect("bits >= 1")
     }
 
     /// Deterministic clock variant of [`Self::current_difficulty`].
     pub fn current_difficulty_at(&self, now: Instant) -> Difficulty {
         let mut inner = self.inner.lock();
-        let elapsed = now.saturating_duration_since(inner.origin);
+        let drained = self.drain_stripes();
+        let elapsed = now.saturating_duration_since(self.origin);
         self.advance_window(&mut inner, elapsed);
+        inner.curr_count = inner.curr_count.saturating_add(drained);
         let rps = self.estimate_rps_locked(&inner, elapsed);
         let bits = self.bits_for_rps(rps);
+        self.cached_current_bits.store(bits, Ordering::Relaxed);
         Difficulty::bits(bits).expect("bits >= 1")
     }
 
-    /// Returns the minimum difficulty that verification should accept right now.
+    /// Returns the minimum difficulty that verification should accept right now (lock-free atomic load).
     ///
     /// Equal to the lowest difficulty issued by this controller within `grace_period`,
     /// clamped to `base_bits..=current_bits`. Never drops below `base_bits`.
+    #[inline]
     pub fn min_accepted_difficulty(&self) -> Difficulty {
-        self.min_accepted_difficulty_at(Instant::now())
+        let bits = self.cached_min_accepted_bits.load(Ordering::Relaxed);
+        Difficulty::bits(bits).expect("min_bits >= 1")
     }
 
     /// Deterministic clock variant of [`Self::min_accepted_difficulty`].
     pub fn min_accepted_difficulty_at(&self, now: Instant) -> Difficulty {
         let mut inner = self.inner.lock();
-        let elapsed = now.saturating_duration_since(inner.origin);
+        let drained = self.drain_stripes();
+        let elapsed = now.saturating_duration_since(self.origin);
         self.advance_window(&mut inner, elapsed);
+        inner.curr_count = inner.curr_count.saturating_add(drained);
         let rps = self.estimate_rps_locked(&inner, elapsed);
         let current = self.bits_for_rps(rps);
         let min_bits = self.min_accepted_locked(&inner, elapsed, current);
+        self.cached_current_bits.store(current, Ordering::Relaxed);
+        self.cached_min_accepted_bits
+            .store(min_bits, Ordering::Relaxed);
         Difficulty::bits(min_bits).expect("min_bits >= 1")
     }
 
@@ -180,17 +225,80 @@ impl AdaptiveDifficulty {
     /// Deterministic clock variant of [`Self::snapshot`].
     pub fn snapshot_at(&self, now: Instant) -> AdaptiveSnapshot {
         let mut inner = self.inner.lock();
-        let elapsed = now.saturating_duration_since(inner.origin);
+        let drained = self.drain_stripes();
+        let elapsed = now.saturating_duration_since(self.origin);
         self.advance_window(&mut inner, elapsed);
+        inner.curr_count = inner.curr_count.saturating_add(drained);
         let estimated_rps = self.estimate_rps_locked(&inner, elapsed);
         let current_bits = self.bits_for_rps(estimated_rps);
         let min_accepted_bits = self.min_accepted_locked(&inner, elapsed, current_bits);
+        self.cached_current_bits
+            .store(current_bits, Ordering::Relaxed);
+        self.cached_min_accepted_bits
+            .store(min_accepted_bits, Ordering::Relaxed);
         AdaptiveSnapshot {
             current_bits,
             min_accepted_bits,
             base_bits: self.cfg.base_bits,
             max_bits: self.cfg.max_bits,
             estimated_rps,
+        }
+    }
+
+    #[cold]
+    fn maybe_sync_now(&self) {
+        let elapsed = Instant::now().saturating_duration_since(self.origin);
+        let now_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+        let last = self.last_sync_ms.load(Ordering::Relaxed);
+        if now_ms < last.saturating_add(SYNC_INTERVAL_MS) && last != 0 {
+            return;
+        }
+        let Some(mut inner) = self.inner.try_lock() else {
+            return;
+        };
+        // Re-check under lock to avoid redundant work.
+        let last_checked = self.last_sync_ms.load(Ordering::Relaxed);
+        if now_ms < last_checked.saturating_add(SYNC_INTERVAL_MS) && last_checked != 0 {
+            return;
+        }
+
+        let drained = self.drain_stripes();
+        self.advance_window(&mut inner, elapsed);
+        inner.curr_count = inner.curr_count.saturating_add(drained);
+
+        let rps = self.estimate_rps_locked(&inner, elapsed);
+        let bits = self.bits_for_rps(rps);
+        if drained > 0 {
+            self.record_issued_locked(&mut inner, elapsed, bits);
+        }
+        let min_bits = self.min_accepted_locked(&inner, elapsed, bits);
+
+        self.cached_current_bits.store(bits, Ordering::Relaxed);
+        self.cached_min_accepted_bits
+            .store(min_bits, Ordering::Relaxed);
+        self.last_sync_ms.store(now_ms.max(1), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn drain_stripes(&self) -> u64 {
+        let mut sum = 0u64;
+        for stripe in &self.stripes {
+            let v = stripe.0.swap(0, Ordering::Relaxed);
+            sum = sum.saturating_add(v);
+        }
+        sum
+    }
+
+    #[inline]
+    fn record_issued_locked(&self, inner: &mut Inner, elapsed: Duration, bits: u8) {
+        let sec_key = elapsed.as_secs().saturating_add(1);
+        let slot_idx = (sec_key as usize) % HISTORY_SLOTS;
+        let slot = &mut inner.issued_history[slot_idx];
+        if slot.sec == sec_key {
+            slot.min_bits = slot.min_bits.min(bits);
+        } else {
+            slot.sec = sec_key;
+            slot.min_bits = bits;
         }
     }
 
@@ -214,7 +322,8 @@ impl AdaptiveDifficulty {
         let win_nanos = self.cfg.window.as_nanos().max(1);
         let offset_nanos = elapsed.as_nanos() % win_nanos;
         let frac_elapsed = (offset_nanos as f64) / (win_nanos as f64);
-        let weighted_count = (inner.prev_count as f64) * (1.0 - frac_elapsed) + (inner.curr_count as f64);
+        let weighted_count =
+            (inner.prev_count as f64) * (1.0 - frac_elapsed) + (inner.curr_count as f64);
         weighted_count / win_secs
     }
 
@@ -226,12 +335,19 @@ impl AdaptiveDifficulty {
         let ratio = rps / threshold;
         // +1 bit per 2× above threshold (e.g. 2× -> +1, 4× -> +2, 8× -> +3)
         let extra = ratio.log2().floor().max(0.0) as u8;
-        self.cfg.base_bits.saturating_add(extra).min(self.cfg.max_bits)
+        self.cfg
+            .base_bits
+            .saturating_add(extra)
+            .min(self.cfg.max_bits)
     }
 
     fn min_accepted_locked(&self, inner: &Inner, elapsed: Duration, current_bits: u8) -> u8 {
         let now_sec = elapsed.as_secs().saturating_add(1);
-        let grace_secs = self.cfg.grace_period.as_secs().min((HISTORY_SLOTS - 1) as u64);
+        let grace_secs = self
+            .cfg
+            .grace_period
+            .as_secs()
+            .min((HISTORY_SLOTS - 1) as u64);
         let cutoff = now_sec.saturating_sub(grace_secs);
 
         let mut min_issued = current_bits;
@@ -258,7 +374,7 @@ mod tests {
             grace_period: Duration::from_secs(30),
         });
 
-        let t0 = adaptive.inner.lock().origin;
+        let t0 = adaptive.origin;
 
         // Low load: stays at base_bits = 16
         assert_eq!(adaptive.record_and_issue_at(t0).as_bits(), 16);

@@ -1,5 +1,6 @@
-use std::sync::Mutex;
 use std::time::Instant;
+
+use parking_lot::Mutex;
 
 const WAYS: usize = 4;
 
@@ -18,10 +19,15 @@ struct Bucket {
     last_refill_ms: u64,
 }
 
+#[repr(align(64))]
 #[derive(Clone, Copy, Default)]
 struct BucketSet {
     entries: [Bucket; WAYS],
 }
+
+/// Cache-line-padded shard lock to eliminate false sharing across worker threads.
+#[repr(align(64))]
+struct PaddedShard(Mutex<Box<[BucketSet]>>);
 
 /// Bounded, fixed-memory, sharded 4-way set-associative per-IP token-bucket rate limiter.
 ///
@@ -29,7 +35,7 @@ struct BucketSet {
 /// allocating per-IP heap entries, making it immune to memory-exhaustion (OOM) attacks
 /// under random-IP floods.
 pub struct BoundedRateLimiter {
-    shards: Box<[Mutex<Box<[BucketSet]>>]>,
+    shards: Box<[PaddedShard]>,
     shard_mask: usize,
     set_mask: usize,
     origin: Instant,
@@ -42,9 +48,9 @@ pub struct BoundedRateLimiter {
 impl BoundedRateLimiter {
     /// Creates a bounded rate limiter with `burst` capacity and `refill_per_sec` sustained rate.
     ///
-    /// Default table: 64 shards × 256 sets × 4 ways = 65,536 tracked clients (~1.5 MiB fixed RAM).
+    /// Default table: 128 shards × 128 sets × 4 ways = 65,536 tracked clients (~1.5 MiB fixed RAM).
     pub fn new(burst: u64, refill_per_sec: u64) -> Self {
-        Self::with_shards_and_sets(64, 256, burst, refill_per_sec)
+        Self::with_shards_and_sets(128, 128, burst, refill_per_sec)
     }
 
     pub fn with_shards_and_sets(
@@ -59,7 +65,11 @@ impl BoundedRateLimiter {
         let refill_per_sec = refill_per_sec.max(1);
 
         let shards = (0..num_shards)
-            .map(|_| Mutex::new(vec![BucketSet::default(); sets_per_shard].into_boxed_slice()))
+            .map(|_| {
+                PaddedShard(Mutex::new(
+                    vec![BucketSet::default(); sets_per_shard].into_boxed_slice(),
+                ))
+            })
             .collect::<Vec<_>>()
             .into_boxed_slice();
 
@@ -79,12 +89,14 @@ impl BoundedRateLimiter {
     }
 
     /// Consumes 1 token for `client_key` at the current wall-clock monotonic time.
-    pub fn check(&self, client_key: &str) -> RateLimitDecision {
+    #[inline]
+    pub fn check(&self, client_key: &[u8]) -> RateLimitDecision {
         self.check_at(client_key, Instant::now())
     }
 
     /// Deterministic clock variant of [`Self::check`] (for unit tests).
-    pub fn check_at(&self, client_key: &str, now: Instant) -> RateLimitDecision {
+    #[inline]
+    pub fn check_at(&self, client_key: &[u8], now: Instant) -> RateLimitDecision {
         let now_ms = now
             .saturating_duration_since(self.origin)
             .as_millis()
@@ -94,9 +106,7 @@ impl BoundedRateLimiter {
         let shard_idx = (key_hash as usize) & self.shard_mask;
         let set_idx = ((key_hash >> 16) as usize) & self.set_mask;
 
-        let mut shard = self.shards[shard_idx]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut shard = self.shards[shard_idx].0.lock();
         let set = &mut shard[set_idx];
 
         let mut victim_idx = 0usize;
@@ -139,11 +149,11 @@ impl BoundedRateLimiter {
         RateLimitDecision::Allowed
     }
 
-    #[inline]
-    fn hash_key(&self, key: &str) -> u64 {
+    #[inline(always)]
+    fn hash_key(&self, key: &[u8]) -> u64 {
         // Keyed FNV-1a + SplitMix64 avalanche finalizer.
         let mut h = 0xcbf29ce484222325u64 ^ self.seed;
-        for &b in key.as_bytes() {
+        for &b in key {
             h ^= b as u64;
             h = h.wrapping_mul(0x100000001b3);
         }
@@ -164,24 +174,24 @@ mod tests {
         let rl = BoundedRateLimiter::with_shards_and_sets(4, 4, 3, 1);
         let t0 = rl.origin;
 
-        assert_eq!(rl.check_at("203.0.113.10", t0), RateLimitDecision::Allowed);
-        assert_eq!(rl.check_at("203.0.113.10", t0), RateLimitDecision::Allowed);
-        assert_eq!(rl.check_at("203.0.113.10", t0), RateLimitDecision::Allowed);
+        assert_eq!(rl.check_at(b"203.0.113.10", t0), RateLimitDecision::Allowed);
+        assert_eq!(rl.check_at(b"203.0.113.10", t0), RateLimitDecision::Allowed);
+        assert_eq!(rl.check_at(b"203.0.113.10", t0), RateLimitDecision::Allowed);
         assert!(matches!(
-            rl.check_at("203.0.113.10", t0),
+            rl.check_at(b"203.0.113.10", t0),
             RateLimitDecision::Limited {
                 retry_after_secs: 1
             }
         ));
 
         // Different IP is unaffected
-        assert_eq!(rl.check_at("198.51.100.7", t0), RateLimitDecision::Allowed);
+        assert_eq!(rl.check_at(b"198.51.100.7", t0), RateLimitDecision::Allowed);
 
         // After 1 second, 1 token has refilled
         let t1 = t0 + Duration::from_secs(1);
-        assert_eq!(rl.check_at("203.0.113.10", t1), RateLimitDecision::Allowed);
+        assert_eq!(rl.check_at(b"203.0.113.10", t1), RateLimitDecision::Allowed);
         assert!(matches!(
-            rl.check_at("203.0.113.10", t1),
+            rl.check_at(b"203.0.113.10", t1),
             RateLimitDecision::Limited { .. }
         ));
     }

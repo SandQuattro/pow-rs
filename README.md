@@ -55,6 +55,18 @@ Measured with `./bench-vs-go/run_comparison.sh` against upstream `github.com/190
 | **Solve 20-bit (12 threads)** | ~1,950 ms est. | **5.74 ms/op** (170.97 MH/s) | **>300×** | **0** |
 | **Browser Solver 16-bit (WASM vs JS)** | 350.73 ms (WebCrypto) | **8.03 ms** (23 KB WASM midstate) | **43.7×** | — |
 
+### Live HTTP Flood Benchmarks (96 concurrent workers, 8 s, localhost)
+
+| Scenario | Upstream Go (`net/http`) | Rust `pow-server` (Axum, optimized) | Server CPU / req |
+|---|---:|---:|---:|
+| **`GET /challenge` flood** (4M rotating IPs) | 128,910 req/s (37.4 s CPU) | **194,589 req/s** (**15.6 s CPU**: 7.1 s user / 8.4 s sys) | **9.99 µs** vs 36.3 µs (**3.6× less CPU**) |
+| **`GET /api/protected` blind flood** (no PoW → `403`) | — | **307,583 req/s** (**21.3 s CPU**: 8.6 s user / 12.8 s sys) | **8.62 µs** (3.46 µs user / 5.16 µs kernel) |
+
+> **Why Rust vs. Go looks like 10× in micro-benchmarks and ~1.5–3.6× over HTTP:**
+> - **Security comes from the v2 protocol & server architecture** (authenticated header, fail-fast timestamp/floor checks, IP+route binding, bounded rate limiter, adaptive difficulty, anti-replay) — not the language alone.
+> - **Over HTTP, Amdahl's law dominates:** once PoW verification is ~0.25 µs and `/challenge` handler logic adds only ~1.1 µs over a bare `403`, **54–60% of server CPU is the Linux TCP stack** (`sys`), not application code. (An optimized Go server without per-request logging/reflection would close part of the gap to ~1.5–2× CPU/req.)
+> - **Where Rust pays off under DDoS:** ~1.5–3.6× lower CPU per request, flat memory with zero GC pauses under garbage floods, and a **23 KB zero-dependency WASM solver** shipped from the same codebase.
+
 ## Workspace Structure
 
 - `crates/pow-rs` — Core library (`PowEngine`, `Difficulty`, `AdaptiveDifficulty`, `MacAlgorithm`, `ReplayGuard`, `ReplayStore`, `SessionToken`, midstate solvers, Criterion benchmarks).

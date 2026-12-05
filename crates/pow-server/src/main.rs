@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{DefaultBodyLimit, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware as axum_mw;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -20,37 +20,26 @@ use pow_rs::{
 use serde::{Deserialize, Serialize};
 use tower_http::services::ServeDir;
 
-use crate::client_ip::{build_context, extract_client_key, OptionalPeerAddr};
-use crate::middleware::{require_pow, require_pow_or_session, AppState, SESSION_COOKIE_NAME};
+use crate::client_ip::{extract_client_key, ContextBuf, OptionalPeerAddr};
+use crate::middleware::{
+    require_pow, require_pow_or_session, stack_json_response, static_json_response, AppState,
+    AppStateInner, SESSION_COOKIE_NAME,
+};
 use crate::ratelimit::{BoundedRateLimiter, RateLimitDecision};
 
 const MAX_ALLOWED_BITS: u8 = 26;
 const MAX_SCOPE_LEN: usize = 128;
 const MAX_REQUEST_BODY_BYTES: usize = 4096;
+const DEFAULT_SCOPE: &str = "/api/protected";
 
-#[derive(Deserialize)]
-struct ChallengeQuery {
-    /// Optional requested difficulty. Clients can NEVER downgrade below server-required
-    /// adaptive difficulty; only values in `required..=MAX_ALLOWED_BITS` are accepted.
-    bits: Option<u8>,
-    /// Legacy hex-zeros alias (`difficulty=5` -> 20 bits). Same no-downgrade rule applies.
-    difficulty: Option<u8>,
-    /// Preset name: `easy` (16), `medium` (20), `hard` (24). Same no-downgrade rule applies.
-    preset: Option<String>,
-    /// Target route scope bound inside the challenge MAC (default: `/api/protected`).
-    scope: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ChallengeResponse {
-    data: String,
-    difficulty_bits: u8,
-    min_required_bits: u8,
-    scope: String,
-    criteria: Option<String>,
-    timelimit_ms: u64,
-    mac_algorithm: String,
-}
+const PROTECTED_OK_BODY: &[u8] = br#"{"ok":true,"message":"Access granted! Strict per-request PoW verified (IP + route bound)."}"#;
+const WEB_OK_BODY: &[u8] = br#"{"ok":true,"message":"Access granted! Verified via stateless IP-bound PoW session or per-request PoW."}"#;
+const BAD_SCOPE_BODY: &[u8] =
+    br#"{"success":false,"error":"invalid scope (must start with '/', <= 128 chars, safe ASCII)"}"#;
+const BAD_PRESET_BODY: &[u8] =
+    br#"{"success":false,"error":"unknown preset (expected easy, medium, or hard)"}"#;
+const BAD_BITS_BODY: &[u8] =
+    br#"{"success":false,"error":"invalid numeric difficulty parameter"}"#;
 
 #[derive(Deserialize)]
 struct SolutionRequest {
@@ -84,12 +73,6 @@ struct SessionResponse {
 }
 
 #[derive(Serialize, Deserialize)]
-struct ProtectedResponse {
-    ok: bool,
-    message: String,
-}
-
-#[derive(Serialize, Deserialize)]
 struct StatusResponse {
     adaptive: AdaptiveSnapshot,
     replay_capacity: usize,
@@ -98,36 +81,54 @@ struct StatusResponse {
     session_ttl_secs: u64,
 }
 
-fn validate_scope(raw: Option<&str>, default: &str) -> Result<String, (StatusCode, String)> {
-    let scope = raw.unwrap_or(default);
-    if scope.is_empty()
-        || scope.len() > MAX_SCOPE_LEN
-        || !scope.starts_with('/')
-        || scope.contains('|')
-        || scope.bytes().any(|b| b.is_ascii_control())
-    {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "invalid scope (must start with '/', <= 128 chars, no '|' or control chars)".to_owned(),
-        ));
+#[inline]
+fn mac_algorithm_name(alg: MacAlgorithm) -> &'static str {
+    match alg {
+        MacAlgorithm::Blake3 => "Blake3",
+        MacAlgorithm::HmacSha512 => "HmacSha512",
+        MacAlgorithm::HmacSha256 => "HmacSha256",
     }
-    Ok(scope.to_owned())
 }
 
-fn enforce_rate_limit(state: &AppState, client_key: &str) -> Option<Response> {
+#[inline]
+fn static_hex_criteria(bits: u8) -> Option<&'static str> {
+    if !bits.is_multiple_of(4) {
+        return None;
+    }
+    const ZEROS: &str = "0000000000000000";
+    let hex_len = (bits / 4) as usize;
+    ZEROS.get(..hex_len)
+}
+
+#[inline]
+fn is_valid_scope(scope: &str) -> bool {
+    !scope.is_empty()
+        && scope.len() <= MAX_SCOPE_LEN
+        && scope.starts_with('/')
+        && !scope
+            .bytes()
+            .any(|b| b == b'|' || b == b'"' || b == b'\\' || b.is_ascii_control())
+}
+
+#[inline]
+fn enforce_rate_limit(state: &AppState, client_key: &[u8]) -> Option<Response> {
     match state.challenge_limiter.check(client_key) {
         RateLimitDecision::Allowed => None,
         RateLimitDecision::Limited { retry_after_secs } => {
-            let mut resp = (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(serde_json::json!({
-                    "success": false,
-                    "error": "rate limit exceeded",
-                    "retry_after_secs": retry_after_secs
-                })),
-            )
-                .into_response();
-            if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+            let mut num = itoa::Buffer::new();
+            let retry_bytes = num.format(retry_after_secs).as_bytes();
+            let mut buf = [0u8; 96];
+            let mut pos = 0usize;
+            let mut push = |s: &[u8]| {
+                buf[pos..pos + s.len()].copy_from_slice(s);
+                pos += s.len();
+            };
+            push(br#"{"success":false,"error":"rate limit exceeded","retry_after_secs":"#);
+            push(retry_bytes);
+            push(b"}");
+
+            let mut resp = stack_json_response(StatusCode::TOO_MANY_REQUESTS, &buf[..pos]);
+            if let Ok(val) = HeaderValue::from_bytes(retry_bytes) {
                 resp.headers_mut().insert(header::RETRY_AFTER, val);
             }
             Some(resp)
@@ -135,20 +136,122 @@ fn enforce_rate_limit(state: &AppState, client_key: &str) -> Option<Response> {
     }
 }
 
+/// Zero-allocation query parser for `GET /challenge`.
+/// Supports `bits`, `difficulty`, `preset`, and `scope` (including `%2F` decoding for `/` in scope).
+struct ParsedChallengeQuery<'a> {
+    bits: Option<u8>,
+    difficulty: Option<u8>,
+    preset: Option<&'a str>,
+    scope_buf: [u8; MAX_SCOPE_LEN],
+    scope_len: Option<usize>,
+}
+
+#[inline]
+fn parse_challenge_query<'a>(
+    query: Option<&'a str>,
+) -> Result<ParsedChallengeQuery<'a>, Response> {
+    let mut parsed = ParsedChallengeQuery {
+        bits: None,
+        difficulty: None,
+        preset: None,
+        scope_buf: [0u8; MAX_SCOPE_LEN],
+        scope_len: None,
+    };
+    let Some(q) = query else {
+        return Ok(parsed);
+    };
+    if q.is_empty() {
+        return Ok(parsed);
+    }
+
+    for pair in q.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        match k {
+            "bits" => {
+                parsed.bits = Some(
+                    v.parse::<u8>()
+                        .map_err(|_| static_json_response(StatusCode::BAD_REQUEST, BAD_BITS_BODY))?,
+                );
+            }
+            "difficulty" => {
+                parsed.difficulty = Some(
+                    v.parse::<u8>()
+                        .map_err(|_| static_json_response(StatusCode::BAD_REQUEST, BAD_BITS_BODY))?,
+                );
+            }
+            "preset" => {
+                parsed.preset = Some(v);
+            }
+            "scope" => {
+                let len = decode_percent_stack(v.as_bytes(), &mut parsed.scope_buf)
+                    .ok_or_else(|| static_json_response(StatusCode::BAD_REQUEST, BAD_SCOPE_BODY))?;
+                parsed.scope_len = Some(len);
+            }
+            _ => {}
+        }
+    }
+    Ok(parsed)
+}
+
+#[inline]
+fn decode_percent_stack(src: &[u8], dst: &mut [u8; MAX_SCOPE_LEN]) -> Option<usize> {
+    let mut i = 0usize;
+    let mut out = 0usize;
+    while i < src.len() {
+        if out >= MAX_SCOPE_LEN {
+            return None;
+        }
+        if src[i] == b'%' {
+            if i + 2 >= src.len() {
+                return None;
+            }
+            let hi = hex_val(src[i + 1])?;
+            let lo = hex_val(src[i + 2])?;
+            dst[out] = (hi << 4) | lo;
+            i += 3;
+        } else {
+            dst[out] = src[i];
+            i += 1;
+        }
+        out += 1;
+    }
+    Some(out)
+}
+
+#[inline(always)]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 async fn get_challenge(
     State(state): State<AppState>,
     headers: HeaderMap,
     OptionalPeerAddr(peer): OptionalPeerAddr,
-    Query(q): Query<ChallengeQuery>,
+    uri: Uri,
 ) -> Response {
     let client_key = extract_client_key(&headers, peer, state.trust_proxy_headers);
-    if let Some(limited) = enforce_rate_limit(&state, &client_key) {
+    if let Some(limited) = enforce_rate_limit(&state, client_key.as_bytes()) {
         return limited;
     }
 
-    let scope = match validate_scope(q.scope.as_deref(), "/api/protected") {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
+    let q = match parse_challenge_query(uri.query()) {
+        Ok(q) => q,
+        Err(resp) => return resp,
+    };
+
+    let scope: &str = match q.scope_len {
+        Some(len) => match std::str::from_utf8(&q.scope_buf[..len]) {
+            Ok(s) if is_valid_scope(s) => s,
+            _ => return static_json_response(StatusCode::BAD_REQUEST, BAD_SCOPE_BODY),
+        },
+        None => DEFAULT_SCOPE,
     };
 
     let required = state.adaptive.record_and_issue();
@@ -158,18 +261,12 @@ async fn get_challenge(
         Some(b)
     } else if let Some(hex) = q.difficulty {
         Some(hex.saturating_mul(4))
-    } else if let Some(preset) = q.preset.as_deref() {
+    } else if let Some(preset) = q.preset {
         match preset {
             "easy" => Some(Difficulty::EASY.as_bits()),
             "medium" => Some(Difficulty::MEDIUM.as_bits()),
             "hard" => Some(Difficulty::HARD.as_bits()),
-            _ => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    "unknown preset (expected easy, medium, or hard)",
-                )
-                    .into_response();
-            }
+            _ => return static_json_response(StatusCode::BAD_REQUEST, BAD_PRESET_BODY),
         }
     } else {
         None
@@ -201,21 +298,46 @@ async fn get_challenge(
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
 
-    let context = build_context(&client_key, &scope);
-    let challenge = state
+    let context = ContextBuf::new(&client_key, scope);
+    let encoded_data = state
         .pow
-        .generate_challenge_with_context(diff, context.as_bytes());
+        .generate_challenge_bytes_with_context(diff, context.as_bytes());
 
-    Json(ChallengeResponse {
-        data: challenge.data,
-        difficulty_bits: challenge.difficulty_bits,
-        min_required_bits: required_bits,
-        scope,
-        criteria: challenge.criteria,
-        timelimit_ms: state.timelimit.as_millis() as u64,
-        mac_algorithm: format!("{:?}", state.pow.mac_algorithm()),
-    })
-    .into_response()
+    // Format fixed-schema JSON directly onto the stack (zero serde_json / String allocations).
+    let mut buf = [0u8; 384];
+    let mut pos = 0usize;
+    let mut push = |s: &[u8]| {
+        buf[pos..pos + s.len()].copy_from_slice(s);
+        pos += s.len();
+    };
+    let mut n1 = itoa::Buffer::new();
+    let mut n2 = itoa::Buffer::new();
+    let mut n3 = itoa::Buffer::new();
+
+    push(br#"{"data":""#);
+    push(&encoded_data);
+    push(br#"","difficulty_bits":"#);
+    push(n1.format(bits).as_bytes());
+    push(br#","min_required_bits":"#);
+    push(n2.format(required_bits).as_bytes());
+    push(br#","scope":""#);
+    push(scope.as_bytes());
+    push(br#"","criteria":"#);
+    match static_hex_criteria(bits) {
+        Some(c) => {
+            push(b"\"");
+            push(c.as_bytes());
+            push(b"\"");
+        }
+        None => push(b"null"),
+    }
+    push(br#","timelimit_ms":"#);
+    push(n3.format(state.timelimit_ms).as_bytes());
+    push(br#","mac_algorithm":""#);
+    push(state.mac_algorithm_str.as_bytes());
+    push(br#""}"#);
+
+    stack_json_response(StatusCode::OK, &buf[..pos])
 }
 
 async fn verify_solution(
@@ -225,16 +347,16 @@ async fn verify_solution(
     Json(req): Json<SolutionRequest>,
 ) -> Response {
     let client_key = extract_client_key(&headers, peer, state.trust_proxy_headers);
-    if let Some(limited) = enforce_rate_limit(&state, &client_key) {
+    if let Some(limited) = enforce_rate_limit(&state, client_key.as_bytes()) {
         return limited;
     }
 
-    let scope = match validate_scope(req.scope.as_deref(), "/api/protected") {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
+    let scope = req.scope.as_deref().unwrap_or(DEFAULT_SCOPE);
+    if !is_valid_scope(scope) {
+        return static_json_response(StatusCode::BAD_REQUEST, BAD_SCOPE_BODY);
+    }
 
-    let context = build_context(&client_key, &scope);
+    let context = ContextBuf::new(&client_key, scope);
     let min_diff = state.adaptive.min_accepted_difficulty();
 
     let started = Instant::now();
@@ -285,11 +407,11 @@ async fn create_session(
     Json(req): Json<SolutionRequest>,
 ) -> Response {
     let client_key = extract_client_key(&headers, peer, state.trust_proxy_headers);
-    if let Some(limited) = enforce_rate_limit(&state, &client_key) {
+    if let Some(limited) = enforce_rate_limit(&state, client_key.as_bytes()) {
         return limited;
     }
 
-    let context = build_context(&client_key, "/session");
+    let context = ContextBuf::new(&client_key, "/session");
     let min_diff = state.adaptive.min_accepted_difficulty();
 
     let started = Instant::now();
@@ -354,19 +476,12 @@ async fn create_session(
     }
 }
 
-async fn protected_endpoint() -> Json<ProtectedResponse> {
-    Json(ProtectedResponse {
-        ok: true,
-        message: "Access granted! Strict per-request PoW verified (IP + route bound).".to_owned(),
-    })
+async fn protected_endpoint() -> Response {
+    static_json_response(StatusCode::OK, PROTECTED_OK_BODY)
 }
 
-async fn web_endpoint() -> Json<ProtectedResponse> {
-    Json(ProtectedResponse {
-        ok: true,
-        message: "Access granted! Verified via stateless IP-bound PoW session or per-request PoW."
-            .to_owned(),
-    })
+async fn web_endpoint() -> Response {
+    static_json_response(StatusCode::OK, WEB_OK_BODY)
 }
 
 async fn status_endpoint(State(state): State<AppState>) -> Json<StatusResponse> {
@@ -374,7 +489,7 @@ async fn status_endpoint(State(state): State<AppState>) -> Json<StatusResponse> 
         adaptive: state.adaptive.snapshot(),
         replay_capacity: state.replay_guard.capacity(),
         replay_live_evictions: state.replay_guard.eviction_count(),
-        timelimit_ms: state.timelimit.as_millis() as u64,
+        timelimit_ms: state.timelimit_ms,
         session_ttl_secs: state.session_ttl.as_secs(),
     })
 }
@@ -391,16 +506,20 @@ pub fn build_router(state: AppState, static_dir: PathBuf) -> Router {
             require_pow_or_session,
         ));
 
+    // Apply body-size cap only to POST endpoints so GET hot paths avoid an extra Tower layer.
+    let post_endpoints = Router::new()
+        .route("/solution", post(verify_solution))
+        .route("/session", post(create_session))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES));
+
     Router::new()
         .route("/", get(|| async { Redirect::temporary("/static/index.html") }))
         .route("/challenge", get(get_challenge))
-        .route("/solution", post(verify_solution))
-        .route("/session", post(create_session))
         .route("/status", get(status_endpoint))
+        .merge(post_endpoints)
         .merge(strict_protected)
         .merge(web_protected)
         .nest_service("/static", ServeDir::new(static_dir))
-        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }
 
@@ -507,24 +626,26 @@ async fn main() {
         .build()
         .expect("failed to initialize PowEngine");
 
-    let adaptive = Arc::new(AdaptiveDifficulty::new(AdaptiveConfig {
+    let adaptive = AdaptiveDifficulty::new(AdaptiveConfig {
         base_bits,
         max_bits,
         threshold_rps,
         window: Duration::from_secs(10),
         grace_period: timelimit,
-    }));
+    });
 
-    let state = AppState {
-        pow: Arc::new(pow),
+    let state = AppState(Arc::new(AppStateInner {
+        pow,
         replay_guard: replay_guard.clone(),
         adaptive,
-        challenge_limiter: Arc::new(BoundedRateLimiter::new(rl_burst, rl_rps)),
+        challenge_limiter: BoundedRateLimiter::new(rl_burst, rl_rps),
         timelimit,
+        timelimit_ms: timelimit.as_millis() as u64,
         session_ttl,
+        mac_algorithm_str: mac_algorithm_name(mac_alg),
         trust_proxy_headers,
         cookie_secure,
-    };
+    }));
 
     let static_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("static");
     let app = build_router(state, static_dir);
@@ -538,7 +659,11 @@ async fn main() {
     println!("  MAC algorithm     : {mac_alg:?}");
     println!("  Adaptive bits     : {base_bits}..={max_bits} (step-up > {threshold_rps} RPS)");
     println!("  Challenge limit   : burst={rl_burst}, refill={rl_rps}/s per IP");
-    println!("  Replay guard      : {} slots (~{} KiB)", replay_guard.capacity(), replay_guard.capacity() * 16 / 1024);
+    println!(
+        "  Replay guard      : {} slots (~{} KiB)",
+        replay_guard.capacity(),
+        replay_guard.capacity() * 16 / 1024
+    );
     println!("  Proxy headers     : trust={trust_proxy_headers}, cookie_secure={cookie_secure}");
     println!("  Demo UI           : http://{addr}/static/index.html");
     println!("  Endpoints         : GET /challenge | POST /solution | POST /session | GET /api/protected | GET /api/web | GET /status");
@@ -564,6 +689,17 @@ mod tests {
     use pow_rs::solve_challenge;
     use tower::ServiceExt;
 
+    #[derive(Deserialize)]
+    struct ChallengeResponse {
+        data: String,
+        difficulty_bits: u8,
+        min_required_bits: u8,
+        scope: String,
+        criteria: Option<String>,
+        timelimit_ms: u64,
+        mac_algorithm: String,
+    }
+
     fn test_app_with(base_bits: u8, burst: u64, threshold_rps: u64) -> Router {
         let timelimit = Duration::from_secs(30);
         let replay_guard = Arc::new(ReplayGuard::default());
@@ -573,23 +709,25 @@ mod tests {
             .with_replay_guard(replay_guard.clone())
             .build()
             .unwrap();
-        let adaptive = Arc::new(AdaptiveDifficulty::new(AdaptiveConfig {
+        let adaptive = AdaptiveDifficulty::new(AdaptiveConfig {
             base_bits,
             max_bits: 20,
             threshold_rps,
             window: Duration::from_secs(10),
             grace_period: timelimit,
-        }));
-        let state = AppState {
-            pow: Arc::new(pow),
+        });
+        let state = AppState(Arc::new(AppStateInner {
+            pow,
             replay_guard,
             adaptive,
-            challenge_limiter: Arc::new(BoundedRateLimiter::new(burst, 1)),
+            challenge_limiter: BoundedRateLimiter::new(burst, 1),
             timelimit,
+            timelimit_ms: timelimit.as_millis() as u64,
             session_ttl: Duration::from_secs(120),
+            mac_algorithm_str: mac_algorithm_name(MacAlgorithm::Blake3),
             trust_proxy_headers: false,
             cookie_secure: false,
-        };
+        }));
         build_router(state, PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("static"))
     }
 
@@ -617,12 +755,12 @@ mod tests {
             .unwrap();
         assert_eq!(downgrade.status(), StatusCode::BAD_REQUEST);
 
-        // 2. Fetch valid server-dictated challenge for IP A & /api/protected
+        // 2. Fetch valid server-dictated challenge for IP A & /api/protected (including percent-encoded scope)
         let resp = app
             .clone()
             .oneshot(with_peer(
                 Request::builder()
-                    .uri("/challenge?scope=/api/protected")
+                    .uri("/challenge?scope=%2Fapi%2Fprotected")
                     .body(Body::empty())
                     .unwrap(),
                 "203.0.113.10",
@@ -635,7 +773,11 @@ mod tests {
             .unwrap();
         let ch: ChallengeResponse = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(ch.difficulty_bits, 12);
+        assert_eq!(ch.min_required_bits, 12);
         assert_eq!(ch.scope, "/api/protected");
+        assert_eq!(ch.criteria.as_deref(), Some("000"));
+        assert_eq!(ch.timelimit_ms, 30_000);
+        assert_eq!(ch.mac_algorithm, "Blake3");
 
         let sol = solve_challenge(&ch.data, Difficulty::bits(12).unwrap());
 
