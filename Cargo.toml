@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pow-rs",
+    "crates/pow-wasm",
+    "crates/pow-server",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["pow-rs contributors"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.bench]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

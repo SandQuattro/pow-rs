@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>pow-rs v2 — Anti-DDoS PoW Demo</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --card: #171a24;
+      --border: #2a2f40;
+      --text: #e6e8f0;
+      --muted: #9399b2;
+      --accent: #7aa2f7;
+      --ok: #9ece6a;
+      --err: #f7768e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 2rem 1rem;
+      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 780px; margin: 0 auto; }
+    h1 { margin: 0 0 0.25rem; font-size: 1.6rem; }
+    .sub { color: var(--muted); margin: 0 0 1.5rem; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.25rem;
+      margin-bottom: 1rem;
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; }
+    label { font-size: 0.9rem; color: var(--muted); }
+    input[type="range"] { width: 180px; }
+    select, button {
+      background: #222638;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.55rem 0.9rem;
+      font-size: 0.92rem;
+      cursor: pointer;
+    }
+    button.primary { background: var(--accent); color: #0f1117; border-color: var(--accent); font-weight: 600; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    pre {
+      background: #0b0d13;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.9rem;
+      overflow-x: auto;
+      font-size: 0.85rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      margin: 0.75rem 0 0;
+    }
+    .badge { display: inline-block; padding: 0.15rem 0.55rem; border-radius: 999px; font-size: 0.78rem; font-weight: 600; }
+    .ok { background: rgba(158, 206, 106, 0.15); color: var(--ok); }
+    .err { background: rgba(247, 118, 142, 0.15); color: var(--err); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>pow-rs v2</h1>
+    <p class="sub">Zero-alloc Rust Anti-DDoS PoW &middot; BLAKE3 MAC &middot; Bit-granular difficulty &middot; WASM Midstate Solver &middot; Anti-Replay</p>
+
+    <div class="card">
+      <div class="row" style="margin-bottom: 1rem;">
+        <label>Difficulty: <strong id="bitsLabel">16 bits</strong> (<span id="avgHashes">~65,536</span> avg hashes)</label>
+        <input id="bits" type="range" min="8" max="24" value="16" />
+        <select id="engine">
+          <option value="wasm">WASM Midstate Solver (~23 KB)</option>
+          <option value="js">Pure JS WebCrypto Fallback</option>
+        </select>
+      </div>
+      <div class="row">
+        <button id="runBtn" class="primary">Solve &amp; Call /api/protected</button>
+        <button id="replayBtn" disabled>Test Anti-Replay (Reuse Last PoW)</button>
+      </div>
+      <pre id="log">Ready. Click "Solve &amp; Call /api/protected" to benchmark client solving + server verification.</pre>
+    </div>
+  </div>
+
+  <script type="module">
+    import { solveChallengeWasm, solveChallengeJs } from '/static/solver.js';
+
+    const bitsInput = document.getElementById('bits');
+    const bitsLabel = document.getElementById('bitsLabel');
+    const avgHashes = document.getElementById('avgHashes');
+    const engineSel = document.getElementById('engine');
+    const runBtn = document.getElementById('runBtn');
+    const replayBtn = document.getElementById('replayBtn');
+    const logEl = document.getElementById('log');
+
+    let lastSolution = null;
+
+    function updateLabel() {
+      const b = Number(bitsInput.value);
+      bitsLabel.textContent = `${b} bits`;
+      avgHashes.textContent = `~${(2 ** b).toLocaleString()}`;
+    }
+    bitsInput.addEventListener('input', updateLabel);
+    updateLabel();
+
+    function log(text) {
+      logEl.textContent = text;
+    }
+
+    runBtn.addEventListener('click', async () => {
+      runBtn.disabled = true;
+      replayBtn.disabled = true;
+      const bits = Number(bitsInput.value);
+      const engine = engineSel.value;
+
+      try {
+        log(`1) Requesting ${bits}-bit challenge from /challenge?bits=${bits}...`);
+        const chResp = await fetch(`/challenge?bits=${bits}`);
+        const ch = await chResp.json();
+
+        log(`2) Solving with ${engine.toUpperCase()}...\nChallenge: ${ch.data} (${ch.mac_algorithm})`);
+        const solveFn = engine === 'wasm' ? solveChallengeWasm : solveChallengeJs;
+        const sol = await solveFn(ch.data, ch.difficulty_bits, {
+          onProgress: (iters, ms) => {
+            const rate = Math.round(iters / (ms / 1000));
+            log(`2) Solving with ${engine.toUpperCase()}... ${iters.toLocaleString()} hashes (${rate.toLocaleString()} H/s)`);
+          },
+        });
+        lastSolution = sol;
+
+        const rate = Math.round(sol.iterations / Math.max(sol.elapsedMs / 1000, 0.0001));
+        const apiResp = await fetch('/api/protected', {
+          headers: {
+            'X-Pow-Data': sol.data,
+            'X-Pow-Value': sol.value,
+            'X-Pow-Hash': sol.hash,
+          },
+        });
+        const verifyNs = apiResp.headers.get('x-pow-verify-ns') || 'n/a';
+        const body = await apiResp.json();
+
+        log(
+          [
+            `Status          : HTTP ${apiResp.status} (${apiResp.ok ? 'VERIFIED' : 'REJECTED'})`,
+            `Engine          : ${sol.engine}`,
+            `Client solve    : ${sol.elapsedMs.toFixed(2)} ms (${sol.iterations.toLocaleString()} hashes, ${rate.toLocaleString()} H/s)`,
+            `Server verify   : ${verifyNs} ns`,
+            `Challenge MAC   : ${ch.mac_algorithm} (v2 signed header)`,
+            `Value           : ${sol.value}`,
+            `SHA-256         : ${sol.hash}`,
+            `API response    : ${JSON.stringify(body)}`,
+          ].join('\n'),
+        );
+        replayBtn.disabled = false;
+      } catch (e) {
+        log(`Error: ${e.message}`);
+      } finally {
+        runBtn.disabled = false;
+      }
+    });
+
+    replayBtn.addEventListener('click', async () => {
+      if (!lastSolution) return;
+      const resp = await fetch('/api/protected', {
+        headers: {
+          'X-Pow-Data': lastSolution.data,
+          'X-Pow-Value': lastSolution.value,
+          'X-Pow-Hash': lastSolution.hash,
+        },
+      });
+      const body = await resp.json();
+      log(
+        [
+          `Anti-Replay Test -> HTTP ${resp.status}`,
+          `Response: ${JSON.stringify(body, null, 2)}`,
+        ].join('\n'),
+      );
+    });
+  </script>
+</body>
+</html>

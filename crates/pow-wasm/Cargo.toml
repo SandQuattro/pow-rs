@@ -1,0 +1,9 @@
+[package]
+name = "pow-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency, ~23KB WebAssembly SHA-256 midstate solver for pow-rs v2."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
