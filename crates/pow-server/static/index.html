@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>pow-rs v2 — Anti-DDoS PoW Demo</title>
+  <title>pow-rs v2 — Hardened Anti-DDoS PoW Demo</title>
   <style>
     :root {
       --bg: #0f1117;
@@ -24,7 +24,7 @@
       color: var(--text);
       line-height: 1.5;
     }
-    .wrap { max-width: 780px; margin: 0 auto; }
+    .wrap { max-width: 820px; margin: 0 auto; }
     h1 { margin: 0 0 0.25rem; font-size: 1.6rem; }
     .sub { color: var(--muted); margin: 0 0 1.5rem; }
     .card {
@@ -58,30 +58,33 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       margin: 0.75rem 0 0;
     }
-    .badge { display: inline-block; padding: 0.15rem 0.55rem; border-radius: 999px; font-size: 0.78rem; font-weight: 600; }
-    .ok { background: rgba(158, 206, 106, 0.15); color: var(--ok); }
-    .err { background: rgba(247, 118, 142, 0.15); color: var(--err); }
   </style>
 </head>
 <body>
   <div class="wrap">
-    <h1>pow-rs v2</h1>
-    <p class="sub">Zero-alloc Rust Anti-DDoS PoW &middot; BLAKE3 MAC &middot; Bit-granular difficulty &middot; WASM Midstate Solver &middot; Anti-Replay</p>
+    <h1>pow-rs v2 (Hardened)</h1>
+    <p class="sub">Zero-alloc Rust Anti-DDoS PoW &middot; Adaptive Difficulty &middot; IP+Route Context Binding &middot; Stateless Session Pass &middot; Bounded Rate Limiter &amp; Anti-Replay</p>
 
     <div class="card">
-      <div class="row" style="margin-bottom: 1rem;">
-        <label>Difficulty: <strong id="bitsLabel">16 bits</strong> (<span id="avgHashes">~65,536</span> avg hashes)</label>
-        <input id="bits" type="range" min="8" max="24" value="16" />
+      <div class="row" style="margin-bottom: 0.75rem;">
+        <label>Min Difficulty (server-enforced): <strong id="bitsLabel">16 bits</strong> (<span id="avgHashes">~65,536</span> avg hashes)</label>
+        <input id="bits" type="range" min="16" max="24" value="16" />
         <select id="engine">
           <option value="wasm">WASM Midstate Solver (~23 KB)</option>
           <option value="js">Pure JS WebCrypto Fallback</option>
         </select>
       </div>
-      <div class="row">
+      <div class="row" style="margin-bottom: 0.75rem;">
         <button id="runBtn" class="primary">Solve &amp; Call /api/protected</button>
-        <button id="replayBtn" disabled>Test Anti-Replay (Reuse Last PoW)</button>
+        <button id="sessionBtn">Solve Once &amp; Mint Session Cookie</button>
+        <button id="webBtn">Call /api/web (Uses Session)</button>
       </div>
-      <pre id="log">Ready. Click "Solve &amp; Call /api/protected" to benchmark client solving + server verification.</pre>
+      <div class="row">
+        <button id="replayBtn" disabled>Test Anti-Replay</button>
+        <button id="downgradeBtn">Test Downgrade (?bits=4)</button>
+        <button id="statusBtn">Server /status</button>
+      </div>
+      <pre id="log">Ready. Click "Solve &amp; Call /api/protected" for strict per-request PoW, or "Solve Once &amp; Mint Session Cookie" for stateless web sessions.</pre>
     </div>
   </div>
 
@@ -93,7 +96,11 @@
     const avgHashes = document.getElementById('avgHashes');
     const engineSel = document.getElementById('engine');
     const runBtn = document.getElementById('runBtn');
+    const sessionBtn = document.getElementById('sessionBtn');
+    const webBtn = document.getElementById('webBtn');
     const replayBtn = document.getElementById('replayBtn');
+    const downgradeBtn = document.getElementById('downgradeBtn');
+    const statusBtn = document.getElementById('statusBtn');
     const logEl = document.getElementById('log');
 
     let lastSolution = null;
@@ -110,25 +117,41 @@
       logEl.textContent = text;
     }
 
+    async function fetchChallenge(scope, requestedBits) {
+      const params = new URLSearchParams({ scope });
+      if (requestedBits != null) {
+        params.set('bits', String(requestedBits));
+      }
+      const resp = await fetch(`/challenge?${params.toString()}`);
+      if (!resp.ok) {
+        const text = await resp.text();
+        throw new Error(`HTTP ${resp.status}: ${text}`);
+      }
+      return resp.json();
+    }
+
+    async function solveWithSelectedEngine(ch) {
+      const engine = engineSel.value;
+      const solveFn = engine === 'wasm' ? solveChallengeWasm : solveChallengeJs;
+      return solveFn(ch.data, ch.difficulty_bits, {
+        onProgress: (iters, ms) => {
+          const rate = Math.round(iters / (ms / 1000));
+          log(`2) Solving (${ch.difficulty_bits} bits) with ${engine.toUpperCase()}... ${iters.toLocaleString()} hashes (${rate.toLocaleString()} H/s)`);
+        },
+      });
+    }
+
     runBtn.addEventListener('click', async () => {
       runBtn.disabled = true;
       replayBtn.disabled = true;
       const bits = Number(bitsInput.value);
-      const engine = engineSel.value;
 
       try {
-        log(`1) Requesting ${bits}-bit challenge from /challenge?bits=${bits}...`);
-        const chResp = await fetch(`/challenge?bits=${bits}`);
-        const ch = await chResp.json();
+        log(`1) Requesting challenge for scope=/api/protected (bits=${bits})...`);
+        const ch = await fetchChallenge('/api/protected', bits);
 
-        log(`2) Solving with ${engine.toUpperCase()}...\nChallenge: ${ch.data} (${ch.mac_algorithm})`);
-        const solveFn = engine === 'wasm' ? solveChallengeWasm : solveChallengeJs;
-        const sol = await solveFn(ch.data, ch.difficulty_bits, {
-          onProgress: (iters, ms) => {
-            const rate = Math.round(iters / (ms / 1000));
-            log(`2) Solving with ${engine.toUpperCase()}... ${iters.toLocaleString()} hashes (${rate.toLocaleString()} H/s)`);
-          },
-        });
+        log(`2) Solving ${ch.difficulty_bits}-bit challenge (server min: ${ch.min_required_bits})...\nChallenge: ${ch.data} (${ch.mac_algorithm})`);
+        const sol = await solveWithSelectedEngine(ch);
         lastSolution = sol;
 
         const rate = Math.round(sol.iterations / Math.max(sol.elapsedMs / 1000, 0.0001));
@@ -140,15 +163,17 @@
           },
         });
         const verifyNs = apiResp.headers.get('x-pow-verify-ns') || 'n/a';
+        const authMode = apiResp.headers.get('x-pow-auth') || 'n/a';
         const body = await apiResp.json();
 
         log(
           [
             `Status          : HTTP ${apiResp.status} (${apiResp.ok ? 'VERIFIED' : 'REJECTED'})`,
+            `Auth mode       : ${authMode} (IP + route context bound)`,
             `Engine          : ${sol.engine}`,
             `Client solve    : ${sol.elapsedMs.toFixed(2)} ms (${sol.iterations.toLocaleString()} hashes, ${rate.toLocaleString()} H/s)`,
             `Server verify   : ${verifyNs} ns`,
-            `Challenge MAC   : ${ch.mac_algorithm} (v2 signed header)`,
+            `Challenge MAC   : ${ch.mac_algorithm} (v2 signed header + IP|/api/protected)`,
             `Value           : ${sol.value}`,
             `SHA-256         : ${sol.hash}`,
             `API response    : ${JSON.stringify(body)}`,
@@ -160,6 +185,55 @@
       } finally {
         runBtn.disabled = false;
       }
+    });
+
+    sessionBtn.addEventListener('click', async () => {
+      sessionBtn.disabled = true;
+      const bits = Number(bitsInput.value);
+
+      try {
+        log(`1) Requesting /session challenge (bits=${bits})...`);
+        const ch = await fetchChallenge('/session', bits);
+
+        log(`2) Solving ${ch.difficulty_bits}-bit session challenge...`);
+        const sol = await solveWithSelectedEngine(ch);
+
+        const sessResp = await fetch('/session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ data: sol.data, value: sol.value, hash: sol.hash }),
+        });
+        const body = await sessResp.json();
+        log(
+          [
+            `Session Exchange -> HTTP ${sessResp.status}`,
+            `Client solve     : ${sol.elapsedMs.toFixed(2)} ms (${sol.iterations.toLocaleString()} hashes)`,
+            `Server verify    : ${body.verify_time_ns} ns`,
+            `Cookie set       : pow_session (HttpOnly, SameSite=Lax, IP-bound)`,
+            `Response         : ${JSON.stringify(body, null, 2)}`,
+            `\nNow click "Call /api/web (Uses Session)" — zero client PoW needed until TTL expires!`,
+          ].join('\n'),
+        );
+      } catch (e) {
+        log(`Error: ${e.message}`);
+      } finally {
+        sessionBtn.disabled = false;
+      }
+    });
+
+    webBtn.addEventListener('click', async () => {
+      const resp = await fetch('/api/web');
+      const authMode = resp.headers.get('x-pow-auth') || 'none';
+      const verifyNs = resp.headers.get('x-pow-verify-ns') || 'n/a';
+      const body = await resp.json();
+      log(
+        [
+          `GET /api/web -> HTTP ${resp.status}`,
+          `Auth mode    : ${authMode}`,
+          `Server verify: ${verifyNs} ns`,
+          `Response     : ${JSON.stringify(body, null, 2)}`,
+        ].join('\n'),
+      );
     });
 
     replayBtn.addEventListener('click', async () => {
@@ -178,6 +252,23 @@
           `Response: ${JSON.stringify(body, null, 2)}`,
         ].join('\n'),
       );
+    });
+
+    downgradeBtn.addEventListener('click', async () => {
+      const resp = await fetch('/challenge?bits=4&scope=/api/protected');
+      const text = await resp.text();
+      log(
+        [
+          `Difficulty Downgrade Test (?bits=4) -> HTTP ${resp.status}`,
+          `Server response: ${text}`,
+        ].join('\n'),
+      );
+    });
+
+    statusBtn.addEventListener('click', async () => {
+      const resp = await fetch('/status');
+      const body = await resp.json();
+      log(`GET /status -> HTTP ${resp.status}\n${JSON.stringify(body, null, 2)}`);
     });
   </script>
 </body>

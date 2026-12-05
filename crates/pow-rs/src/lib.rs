@@ -17,21 +17,26 @@
 //! - **Midstate SHA-256 solver:** compresses the constant 64-byte prefix once (single-threaded
 //!   and Rayon parallel).
 
+pub mod adaptive;
 pub mod error;
 pub mod mac;
 pub mod protocol;
 pub mod replay;
 mod rng;
+pub mod session;
 pub mod solver;
 pub mod verify;
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub use adaptive::{AdaptiveConfig, AdaptiveDifficulty, AdaptiveSnapshot};
 pub use error::PowError;
 pub use mac::MacAlgorithm;
 pub use protocol::{Difficulty, ENCODED_CHALLENGE_LEN, PROTOCOL_VERSION, RAW_CHALLENGE_LEN};
-pub use replay::ReplayGuard;
+pub use replay::{ReplayGuard, ReplayStore};
+pub use rng::generate_secret_key;
+pub use session::{SessionToken, VerifiedSession, ENCODED_SESSION_LEN};
 pub use solver::{solve_challenge, Solution};
 #[cfg(feature = "parallel")]
 pub use solver::solve_challenge_parallel;
@@ -71,7 +76,8 @@ pub struct PowBuilder<'a> {
     mac_algorithm: MacAlgorithm,
     max_value_len: usize,
     max_clock_skew: Duration,
-    replay_guard: Option<Arc<ReplayGuard>>,
+    min_difficulty: Option<Difficulty>,
+    replay_store: Option<Arc<dyn ReplayStore>>,
 }
 
 impl<'a> PowBuilder<'a> {
@@ -93,15 +99,29 @@ impl<'a> PowBuilder<'a> {
         self
     }
 
+    /// Enforces a minimum accepted difficulty floor on all verifications performed by this engine.
+    ///
+    /// Challenges with fewer leading zero bits are rejected fail-fast before MAC or SHA-256 work.
+    pub fn min_difficulty(mut self, min_difficulty: Difficulty) -> Self {
+        self.min_difficulty = Some(min_difficulty);
+        self
+    }
+
     /// Enables bounded in-memory anti-replay protection with a custom [`ReplayGuard`].
     pub fn with_replay_guard(mut self, guard: Arc<ReplayGuard>) -> Self {
-        self.replay_guard = Some(guard);
+        self.replay_store = Some(guard);
+        self
+    }
+
+    /// Enables anti-replay protection backed by any custom [`ReplayStore`] (e.g. Redis/Valkey).
+    pub fn with_replay_store(mut self, store: Arc<dyn ReplayStore>) -> Self {
+        self.replay_store = Some(store);
         self
     }
 
     /// Enables bounded anti-replay protection with default capacity (65,536 active nonces, ~1 MiB).
     pub fn with_default_replay_guard(mut self) -> Self {
-        self.replay_guard = Some(Arc::new(ReplayGuard::default()));
+        self.replay_store = Some(Arc::new(ReplayGuard::default()));
         self
     }
 
@@ -114,21 +134,23 @@ impl<'a> PowBuilder<'a> {
             mac: MacEngine::new(self.mac_algorithm, self.secret_key),
             max_value_len: self.max_value_len,
             max_clock_skew_micros: self.max_clock_skew.as_micros().min(i64::MAX as u128) as i64,
-            replay_guard: self.replay_guard,
+            min_difficulty: self.min_difficulty,
+            replay_store: self.replay_store,
         })
     }
 }
 
 /// Stateless (or optionally anti-replay-backed) v2 Proof-of-Work generator and verifier.
 ///
-/// Cheap to clone (`Arc` around optional [`ReplayGuard`], small stack MAC midstates) and
+/// Cheap to clone (`Arc` around optional [`ReplayStore`], small stack MAC midstates) and
 /// safe to share across threads (`Send + Sync`).
 #[derive(Clone)]
 pub struct PowEngine {
     mac: MacEngine,
     max_value_len: usize,
     max_clock_skew_micros: i64,
-    replay_guard: Option<Arc<ReplayGuard>>,
+    min_difficulty: Option<Difficulty>,
+    replay_store: Option<Arc<dyn ReplayStore>>,
 }
 
 impl PowEngine {
@@ -145,8 +167,15 @@ impl PowEngine {
             mac_algorithm: MacAlgorithm::default(),
             max_value_len: DEFAULT_MAX_VALUE_LEN,
             max_clock_skew: DEFAULT_MAX_CLOCK_SKEW,
-            replay_guard: None,
+            min_difficulty: None,
+            replay_store: None,
         }
+    }
+
+    /// Returns the configured engine-wide minimum difficulty floor, if any.
+    #[inline]
+    pub const fn min_difficulty(&self) -> Option<Difficulty> {
+        self.min_difficulty
     }
 
     /// Returns the configured MAC algorithm.
@@ -243,7 +272,7 @@ impl PowEngine {
         value: &str,
         timelimit: Duration,
     ) -> Result<VerifiedProof, PowError> {
-        self.verify_inner(data, value, None, timelimit, &[], now_unix_micros())
+        self.verify_inner(data, value, None, timelimit, &[], None, now_unix_micros())
     }
 
     /// Verifies `(data, value)` bound to `context` without requiring a redundant hex `hash`.
@@ -255,7 +284,7 @@ impl PowEngine {
         timelimit: Duration,
         context: &[u8],
     ) -> Result<VerifiedProof, PowError> {
-        self.verify_inner(data, value, None, timelimit, context, now_unix_micros())
+        self.verify_inner(data, value, None, timelimit, context, None, now_unix_micros())
     }
 
     /// Verifies a client's `(data, value, hash)` submission bound to `context`.
@@ -268,18 +297,115 @@ impl PowEngine {
         timelimit: Duration,
         context: &[u8],
     ) -> Result<VerifiedProof, PowError> {
-        self.verify_inner(data, value, Some(hash), timelimit, context, now_unix_micros())
+        self.verify_inner(
+            data,
+            value,
+            Some(hash),
+            timelimit,
+            context,
+            None,
+            now_unix_micros(),
+        )
+    }
+
+    /// Verifies `(data, value, hash)` bound to `context` AND enforces a per-call `min_difficulty`
+    /// floor (combined with any engine-wide `min_difficulty` via `max`).
+    #[inline]
+    pub fn verify_solution_strict(
+        &self,
+        data: &str,
+        value: &str,
+        hash: &str,
+        timelimit: Duration,
+        context: &[u8],
+        min_difficulty: Difficulty,
+    ) -> Result<VerifiedProof, PowError> {
+        self.verify_inner(
+            data,
+            value,
+            Some(hash),
+            timelimit,
+            context,
+            Some(min_difficulty),
+            now_unix_micros(),
+        )
+    }
+
+    /// Verifies `(data, value)` bound to `context` AND enforces a per-call `min_difficulty` floor.
+    #[inline]
+    pub fn verify_proof_strict(
+        &self,
+        data: &str,
+        value: &str,
+        timelimit: Duration,
+        context: &[u8],
+        min_difficulty: Difficulty,
+    ) -> Result<VerifiedProof, PowError> {
+        self.verify_inner(
+            data,
+            value,
+            None,
+            timelimit,
+            context,
+            Some(min_difficulty),
+            now_unix_micros(),
+        )
+    }
+
+    /// Issues a stateless, MAC-authenticated [`SessionToken`] bound to `context` (e.g. client IP)
+    /// after verifying a PoW solution.
+    pub fn issue_session_token(
+        &self,
+        proof: &VerifiedProof,
+        ttl: Duration,
+        context: &[u8],
+    ) -> SessionToken {
+        let ttl_micros = ttl.as_micros().min(i64::MAX as u128) as i64;
+        let expires_at_micros = now_unix_micros().saturating_add(ttl_micros);
+        let session_id = rng::next_nonce();
+        let encoded = session::encode_session(
+            &self.mac,
+            proof.difficulty,
+            expires_at_micros,
+            session_id,
+            context,
+        );
+        // SAFETY: Base64URL output is strictly ASCII.
+        let token = unsafe { String::from_utf8_unchecked(encoded.to_vec()) };
+        SessionToken {
+            token,
+            expires_at_micros,
+            difficulty_bits: proof.difficulty.as_bits(),
+        }
+    }
+
+    /// Verifies a stateless [`SessionToken`] bound to `context` with zero heap allocations.
+    #[inline]
+    pub fn verify_session_token(
+        &self,
+        token: &str,
+        context: &[u8],
+        min_difficulty: Option<Difficulty>,
+    ) -> Result<VerifiedSession, PowError> {
+        let effective_min = match (self.min_difficulty, min_difficulty) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        session::verify_session(&self.mac, token, context, effective_min, now_unix_micros())
     }
 
     /// Fail-fast, zero-allocation verification pipeline:
     /// 1. Bounds check on `value.len()` (blocks giant-input SHA-256 DoS).
-    /// 2. Stack Base64URL decode + version + MAC algorithm + difficulty validation.
+    /// 2. Stack Base64URL decode + version + MAC algorithm + difficulty + minimum difficulty check.
     /// 3. Timestamp & clock-skew check (rejects expired challenges BEFORE any crypto).
     /// 4. Optional hex `hash` format & difficulty pre-check (BEFORE SHA-256 & MAC).
     /// 5. Constant-time MAC verification over `(version || alg || difficulty || timestamp || nonce || context)`.
     /// 6. Read-only anti-replay lookup (rejects already-spent nonces BEFORE SHA-256).
     /// 7. Single-pass `SHA-256(data || value)` + bit-level difficulty check + hash match.
     /// 8. Atomic anti-replay commit (only after PoW is verified, so attackers cannot burn nonces).
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn verify_inner(
         &self,
@@ -288,6 +414,7 @@ impl PowEngine {
         expected_hash_hex: Option<&str>,
         timelimit: Duration,
         context: &[u8],
+        min_difficulty: Option<Difficulty>,
         now_micros: i64,
     ) -> Result<VerifiedProof, PowError> {
         if value.len() > self.max_value_len {
@@ -300,6 +427,22 @@ impl PowEngine {
 
         if parsed.mac_algorithm != self.mac.algorithm() {
             return Err(PowError::MacAlgorithmMismatch);
+        }
+
+        // Enforce effective minimum difficulty BEFORE any MAC or SHA-256 work.
+        let effective_min = match (self.min_difficulty, min_difficulty) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(min_diff) = effective_min {
+            if parsed.difficulty.as_bits() < min_diff.as_bits() {
+                return Err(PowError::DifficultyTooLow {
+                    actual_bits: parsed.difficulty.as_bits(),
+                    min_bits: min_diff.as_bits(),
+                });
+            }
         }
 
         // Step 3: Check timestamp BEFORE running any cryptographic hash.
@@ -332,8 +475,8 @@ impl PowEngine {
         }
 
         // Step 6: Fast read-only anti-replay check before spending SHA-256 work.
-        if let Some(guard) = &self.replay_guard {
-            if guard.is_spent(parsed.nonce, now_micros) {
+        if let Some(store) = &self.replay_store {
+            if store.is_spent(parsed.nonce, now_micros) {
                 return Err(PowError::ReplayDetected);
             }
         }
@@ -351,10 +494,10 @@ impl PowEngine {
             }
         }
 
-        // Step 8: Atomically commit nonce to anti-replay guard after valid PoW.
-        if let Some(guard) = &self.replay_guard {
+        // Step 8: Atomically commit nonce to anti-replay store after valid PoW.
+        if let Some(store) = &self.replay_store {
             let expires_at = parsed.timestamp_micros.saturating_add(timelimit_micros);
-            if !guard.try_mark_spent(parsed.nonce, expires_at, now_micros) {
+            if !store.try_mark_spent(parsed.nonce, expires_at, now_micros) {
                 return Err(PowError::ReplayDetected);
             }
         }
@@ -548,5 +691,135 @@ mod tests {
             .verify_solution(&sol.data, &sol.value, &sol.hash, Duration::from_secs(10))
             .unwrap();
         assert_eq!(verified.difficulty, diff);
+    }
+
+    #[test]
+    fn enforces_engine_and_per_call_min_difficulty() {
+        let pow = PowEngine::builder(b"min-diff-secret-key")
+            .min_difficulty(Difficulty::bits(12).unwrap())
+            .build()
+            .unwrap();
+
+        // A genuinely signed 8-bit challenge must still be rejected by engine floor (12 bits)
+        let weak_ch = pow.generate_challenge(Difficulty::bits(8).unwrap());
+        let weak_sol = solve_challenge(&weak_ch.data, Difficulty::bits(8).unwrap());
+        assert_eq!(
+            pow.verify_proof(&weak_sol.data, &weak_sol.value, Duration::from_secs(10))
+                .unwrap_err(),
+            PowError::DifficultyTooLow {
+                actual_bits: 8,
+                min_bits: 12,
+            }
+        );
+
+        // A 12-bit challenge passes engine floor, but fails a stricter per-call floor (14 bits)
+        let ok_ch = pow.generate_challenge_with_context(Difficulty::bits(12).unwrap(), b"ip:/api");
+        let ok_sol = solve_challenge(&ok_ch.data, Difficulty::bits(12).unwrap());
+        assert_eq!(
+            pow.verify_proof_strict(
+                &ok_sol.data,
+                &ok_sol.value,
+                Duration::from_secs(10),
+                b"ip:/api",
+                Difficulty::bits(14).unwrap(),
+            )
+            .unwrap_err(),
+            PowError::DifficultyTooLow {
+                actual_bits: 12,
+                min_bits: 14,
+            }
+        );
+
+        // Matches strict floor -> succeeds
+        pow.verify_proof_strict(
+            &ok_sol.data,
+            &ok_sol.value,
+            Duration::from_secs(10),
+            b"ip:/api",
+            Difficulty::bits(12).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn replay_guard_tracks_live_evictions() {
+        // Tiny 1-shard, 1-set (4-way) guard to force deterministic live evictions
+        let guard = ReplayGuard::with_shards_and_sets(1, 1);
+        assert_eq!(guard.capacity(), 4);
+        assert_eq!(guard.eviction_count(), 0);
+
+        let now = 1_000_000i64;
+        let exp = now + 30_000_000;
+        for nonce in 1..=4 {
+            assert!(guard.try_mark_spent(nonce, exp, now));
+        }
+        assert_eq!(guard.eviction_count(), 0);
+
+        // 5th live nonce evicts one unexpired entry
+        assert!(guard.try_mark_spent(5, exp, now));
+        assert_eq!(guard.eviction_count(), 1);
+    }
+
+    #[test]
+    fn session_token_roundtrip_context_and_domain_separation() {
+        let pow = PowEngine::new(b"session-secret-key").unwrap();
+        let diff = Difficulty::bits(10).unwrap();
+        let ch = pow.generate_challenge_with_context(diff, b"198.51.100.7|/session");
+        let sol = solve_challenge(&ch.data, diff);
+        let proof = pow
+            .verify_proof_strict(
+                &sol.data,
+                &sol.value,
+                Duration::from_secs(30),
+                b"198.51.100.7|/session",
+                diff,
+            )
+            .unwrap();
+
+        let sess = pow.issue_session_token(&proof, Duration::from_secs(60), b"198.51.100.7");
+        assert_eq!(sess.token.len(), ENCODED_SESSION_LEN);
+
+        // Valid context succeeds
+        let verified = pow
+            .verify_session_token(&sess.token, b"198.51.100.7", Some(diff))
+            .unwrap();
+        assert_eq!(verified.difficulty, diff);
+
+        // Different IP fails
+        assert_eq!(
+            pow.verify_session_token(&sess.token, b"203.0.113.99", Some(diff))
+                .unwrap_err(),
+            PowError::InvalidSessionToken
+        );
+
+        // Higher min_difficulty fails
+        assert_eq!(
+            pow.verify_session_token(
+                &sess.token,
+                b"198.51.100.7",
+                Some(Difficulty::bits(16).unwrap())
+            )
+            .unwrap_err(),
+            PowError::DifficultyTooLow {
+                actual_bits: 10,
+                min_bits: 16,
+            }
+        );
+
+        // Challenge token cannot be accepted as a session token (domain separation)
+        assert_eq!(
+            pow.verify_session_token(&ch.data, b"198.51.100.7|/session", None)
+                .unwrap_err(),
+            PowError::InvalidSessionToken
+        );
+
+        // Expired session token fails
+        let expired = pow.issue_session_token(&proof, Duration::ZERO, b"198.51.100.7");
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(
+            pow.verify_session_token(&expired.token, b"198.51.100.7", None)
+                .unwrap_err(),
+            PowError::SessionExpired
+        );
     }
 }

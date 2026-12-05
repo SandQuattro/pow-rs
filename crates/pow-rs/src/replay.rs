@@ -1,6 +1,28 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use parking_lot::Mutex;
 
 const WAYS: usize = 4;
+
+/// Pluggable anti-replay storage backend for spent challenge nonces.
+///
+/// Implement this trait to back `PowEngine` with a shared distributed store
+/// (e.g. Redis/Valkey `SET NX PX` or Memcached `ADD`) in multi-replica deployments.
+/// Single-node deployments can use the built-in zero-allocation [`ReplayGuard`].
+pub trait ReplayStore: Send + Sync {
+    /// Read-only check whether `nonce` is currently recorded and unexpired.
+    ///
+    /// Called before computing SHA-256 so replayed solutions are dropped cheaply
+    /// without letting unverified requests burn a legitimate client's nonce.
+    fn is_spent(&self, nonce: u64, now_micros: i64) -> bool;
+
+    /// Atomically checks and records `nonce` until `expires_at_micros`.
+    ///
+    /// Returns `true` if `nonce` was not yet spent and is now recorded;
+    /// returns `false` if `nonce` was already active (replay detected).
+    fn try_mark_spent(&self, nonce: u64, expires_at_micros: i64, now_micros: i64) -> bool;
+}
 
 /// One cache-line-aligned 4-way set (4 * 16 bytes = 64 bytes).
 #[repr(align(64))]
@@ -32,10 +54,15 @@ struct Shard {
 /// Uses a fixed-memory 4-way set-associative table where each set fits inside a single
 /// 64-byte CPU cache line. This makes lookups and inserts O(1) (~15–25 ns) and completely
 /// immune to OOM attacks under DDoS floods.
+///
+/// Monitor [`ReplayGuard::eviction_count`] in production: non-zero live evictions indicate
+/// that active valid solutions exceeded the configured slot capacity within `timelimit`
+/// and capacity should be increased via [`ReplayGuard::recommended_capacity`].
 pub struct ReplayGuard {
     shards: Box<[Mutex<Shard>]>,
     shard_mask: usize,
     set_mask: usize,
+    live_evictions: AtomicU64,
 }
 
 impl Default for ReplayGuard {
@@ -46,6 +73,17 @@ impl Default for ReplayGuard {
 }
 
 impl ReplayGuard {
+    /// Computes a recommended slot capacity for `expected_peak_rps` valid solutions per second
+    /// over a challenge `timelimit`, with a 2× headroom factor to minimize set-associative
+    /// evictions (minimum 65,536 slots).
+    pub fn recommended_capacity(expected_peak_rps: usize, timelimit: Duration) -> usize {
+        let ttl_secs = timelimit.as_secs().max(1) as usize;
+        expected_peak_rps
+            .saturating_mul(ttl_secs)
+            .saturating_mul(2)
+            .max(65_536)
+    }
+
     /// Creates a `ReplayGuard` with at least `min_entries` total slots (rounded up to power-of-two sets).
     pub fn with_capacity(min_entries: usize) -> Self {
         let num_shards = 64usize;
@@ -74,6 +112,7 @@ impl ReplayGuard {
             shards,
             shard_mask: num_shards - 1,
             set_mask: sets_per_shard - 1,
+            live_evictions: AtomicU64::new(0),
         }
     }
 
@@ -81,6 +120,15 @@ impl ReplayGuard {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.shards.len() * (self.set_mask + 1) * WAYS
+    }
+
+    /// Number of still-unexpired entries prematurely evicted due to set saturation.
+    ///
+    /// A rising counter indicates the cache is undersized for the current rate of
+    /// valid solutions within `timelimit` (or that a distributed [`ReplayStore`] is needed).
+    #[inline]
+    pub fn eviction_count(&self) -> u64 {
+        self.live_evictions.load(Ordering::Relaxed)
     }
 
     /// Read-only check whether `nonce` is currently recorded and unexpired.
@@ -129,6 +177,10 @@ impl ReplayGuard {
             }
         }
 
+        if earliest_expiry != i64::MIN {
+            self.live_evictions.fetch_add(1, Ordering::Relaxed);
+        }
+
         set.entries[victim_idx] = Entry {
             nonce,
             expires_at: expires_at_micros,
@@ -147,5 +199,17 @@ impl ReplayGuard {
         let shard_idx = (h as usize) & self.shard_mask;
         let set_idx = ((h >> 16) as usize) & self.set_mask;
         (shard_idx, set_idx)
+    }
+}
+
+impl ReplayStore for ReplayGuard {
+    #[inline]
+    fn is_spent(&self, nonce: u64, now_micros: i64) -> bool {
+        ReplayGuard::is_spent(self, nonce, now_micros)
+    }
+
+    #[inline]
+    fn try_mark_spent(&self, nonce: u64, expires_at_micros: i64, now_micros: i64) -> bool {
+        ReplayGuard::try_mark_spent(self, nonce, expires_at_micros, now_micros)
     }
 }

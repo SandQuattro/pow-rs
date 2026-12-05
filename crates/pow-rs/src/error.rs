@@ -36,6 +36,9 @@ pub enum PowError {
     #[error("solution does not meet required difficulty ({required_bits} leading zero bits)")]
     DifficultyNotMet { required_bits: u8 },
 
+    #[error("challenge difficulty ({actual_bits} bits) is below minimum required ({min_bits} bits)")]
+    DifficultyTooLow { actual_bits: u8, min_bits: u8 },
+
     #[error("solution hash does not match computed SHA-256 digest")]
     InvalidHash,
 
@@ -44,4 +47,10 @@ pub enum PowError {
 
     #[error("challenge nonce was already used (replay detected)")]
     ReplayDetected,
+
+    #[error("invalid session token format or signature")]
+    InvalidSessionToken,
+
+    #[error("session token expired")]
+    SessionExpired,
 }

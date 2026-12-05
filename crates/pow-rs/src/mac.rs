@@ -189,10 +189,68 @@ impl MacEngine {
         }
     }
 
+    /// Computes a domain-separated 32-byte MAC over `(domain || body || context)` with zero heap allocations.
+    #[inline]
+    pub(crate) fn sign_domain(&self, domain: &[u8], body: &[u8], context: &[u8]) -> [u8; 32] {
+        match self {
+            Self::Blake3(engine) => {
+                let mut hasher = blake3::Hasher::new_keyed(&engine.key);
+                hasher.update(domain);
+                hasher.update(body);
+                if !context.is_empty() {
+                    hasher.update(context);
+                }
+                *hasher.finalize().as_bytes()
+            }
+            Self::HmacSha256(engine) => {
+                let mut inner = engine.inner.clone();
+                inner.update(domain);
+                inner.update(body);
+                if !context.is_empty() {
+                    inner.update(context);
+                }
+                let inner_digest = inner.finalize();
+
+                let mut outer = engine.outer.clone();
+                outer.update(inner_digest);
+                outer.finalize().into()
+            }
+            Self::HmacSha512(engine) => {
+                let mut inner = engine.inner.clone();
+                inner.update(domain);
+                inner.update(body);
+                if !context.is_empty() {
+                    inner.update(context);
+                }
+                let inner_digest = inner.finalize();
+
+                let mut outer = engine.outer.clone();
+                outer.update(inner_digest);
+                let full = outer.finalize();
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&full[..32]);
+                out
+            }
+        }
+    }
+
     /// Constant-time MAC verification.
     #[inline]
     pub(crate) fn verify(&self, header: &[u8; 18], context: &[u8], expected: &[u8; 32]) -> bool {
         let computed = self.sign(header, context);
+        bool::from(computed.ct_eq(expected))
+    }
+
+    /// Constant-time domain-separated MAC verification.
+    #[inline]
+    pub(crate) fn verify_domain(
+        &self,
+        domain: &[u8],
+        body: &[u8],
+        context: &[u8],
+        expected: &[u8; 32],
+    ) -> bool {
+        let computed = self.sign_domain(domain, body, context);
         bool::from(computed.ct_eq(expected))
     }
 }

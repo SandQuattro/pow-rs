@@ -13,8 +13,11 @@ Ultra-fast, zero-allocation Anti-DDoS Proof-of-Work library, WebAssembly midstat
   - `MacAlgorithm::HmacSha256`: precomputed HMAC-SHA256 midstates (~2x fewer compressions than Go `crypto/hmac`).
 - **Bit-granular difficulty (`1..=255` bits):** Smooth 2× scaling per bit instead of coarse 16× hex-nibble cliffs, alongside `EASY` (16 bits / `"0000"`), `MEDIUM` (20 bits), and `HARD` (24 bits).
 - **Timestamp + future clock-skew protection** checked *before* any cryptographic work.
-- **Zero-overhead Context Binding:** Bind a challenge to client IP, route, or session inside the MAC at 0 extra bytes on the wire.
-- **Bounded Anti-Replay Cache (`ReplayGuard`):** Optional fixed-memory, 64-shard 4-way set-associative cache (1 CPU cache line per lookup, zero allocations per op, immune to OOM floods).
+- **Zero-overhead Context Binding:** Bind a challenge to client IP (or IPv6 `/64` prefix) and target route inside the MAC at 0 extra bytes on the wire.
+- **Server-enforced Minimum Difficulty & Adaptive Scaling (`AdaptiveDifficulty`):** Rejects client downgrade attempts (`?bits=4`) fail-fast before any crypto, automatically scales difficulty up logarithmically under request spikes, and tracks a grace window so legitimate in-flight solutions succeed.
+- **Pluggable Anti-Replay (`ReplayStore` + `ReplayGuard`):** Built-in fixed-memory 64-shard 4-way set-associative cache (1 CPU cache line per lookup, zero allocations, live-eviction counter + `recommended_capacity` helper) plus a `ReplayStore` trait for distributed Redis/Valkey backends in multi-replica deployments.
+- **Stateless IP-bound PoW Session Passes (`SessionToken`):** Domain-separated MAC-signed session tokens (`POST /session` → `HttpOnly` cookie, ~50 ns verification) so web clients solve PoW once per session while sensitive routes (`/api/protected`) still enforce strict per-request PoW.
+- **Hardened Axum Server (`pow-server`):** Bounded fixed-memory per-IP token-bucket rate limiter on `/challenge`, `/solution`, and `/session`; opt-in proxy header trust (`POW_TRUST_PROXY_HEADERS`); 4 KB request body cap; OS CSPRNG dev keys with strict 32-byte key enforcement in `POW_ENV=production`.
 
 ### Performance Architecture
 - **0 heap allocations on `verify_solution` / `verify_proof`** (vs 16 allocs / 1,016 B/op in Go).
@@ -54,9 +57,9 @@ Measured with `./bench-vs-go/run_comparison.sh` against upstream `github.com/190
 
 ## Workspace Structure
 
-- `crates/pow-rs` — Core library (`PowEngine`, `Difficulty`, `MacAlgorithm`, `ReplayGuard`, midstate solvers, Criterion benchmarks).
+- `crates/pow-rs` — Core library (`PowEngine`, `Difficulty`, `AdaptiveDifficulty`, `MacAlgorithm`, `ReplayGuard`, `ReplayStore`, `SessionToken`, midstate solvers, Criterion benchmarks).
 - `crates/pow-wasm` — Zero-dependency Rust WASM SHA-256 midstate solver (`pow_wasm.wasm`, 23 KB).
-- `crates/pow-server` — Axum HTTP server with `/challenge`, `/solution`, reusable `require_pow` middleware on `/api/protected`, and interactive JS/WASM demo UI.
+- `crates/pow-server` — Hardened Axum HTTP server with bounded per-IP rate limiting on `/challenge`, `/solution`, `/session`, `/status`, strict `require_pow` middleware on `/api/protected`, session-aware `require_pow_or_session` middleware on `/api/web`, and interactive JS/WASM demo UI.
 - `bench-vs-go` — Reproducible Go vs Rust benchmark comparison suite.
 
 ## Quick Start
@@ -82,26 +85,84 @@ make bench
 
 ```rust
 use std::time::Duration;
-use pow_rs::{Difficulty, MacAlgorithm, PowEngine, solve_challenge};
+use pow_rs::{
+    AdaptiveConfig, AdaptiveDifficulty, Difficulty, MacAlgorithm, PowEngine, ReplayGuard,
+    solve_challenge,
+};
+
+let timelimit = Duration::from_secs(30);
+let replay_cap = ReplayGuard::recommended_capacity(2_000, timelimit);
 
 let pow = PowEngine::builder(b"32-byte-secret-key-in-production")
     .mac_algorithm(MacAlgorithm::Blake3)
-    .with_default_replay_guard()
+    .min_difficulty(Difficulty::EASY) // engine-wide floor (16 bits)
+    .with_replay_guard(std::sync::Arc::new(ReplayGuard::with_capacity(replay_cap)))
     .build()?;
 
-// Bind challenge to client IP / endpoint at zero wire overhead
-let ctx = b"203.0.113.10:/api/login";
-let challenge = pow.generate_challenge_with_context(Difficulty::bits(18)?, ctx);
+// Adaptive controller scales difficulty smoothly under traffic spikes
+let adaptive = AdaptiveDifficulty::new(AdaptiveConfig {
+    base_bits: 16,
+    max_bits: 22,
+    threshold_rps: 25,
+    window: Duration::from_secs(10),
+    grace_period: timelimit,
+});
+
+// Bind challenge to client IP (or IPv6 /64) + target route at zero wire overhead
+let ctx = b"203.0.113.10|/api/login";
+let diff = adaptive.record_and_issue();
+let challenge = pow.generate_challenge_with_context(diff, ctx);
 
 // Client solves PoW (native, parallel, WASM, or JS)
-let sol = solve_challenge(&challenge.data, Difficulty::bits(18)?);
+let sol = solve_challenge(&challenge.data, diff);
 
-// Server verifies with zero heap allocations
-let verified = pow.verify_solution_with_context(
+// Server verifies strictly with zero heap allocations
+let verified = pow.verify_solution_strict(
     &sol.data,
     &sol.value,
     &sol.hash,
-    Duration::from_secs(30),
+    timelimit,
     ctx,
+    adaptive.min_accepted_difficulty(),
 )?;
+
+// Optional: exchange a solved PoW for a stateless, IP-bound session token (~50 ns verify)
+let session = pow.issue_session_token(&verified, Duration::from_secs(300), b"203.0.113.10");
+let _ok = pow.verify_session_token(&session.token, b"203.0.113.10", Some(Difficulty::EASY))?;
 ```
+
+## HTTP Server Endpoints & Configuration (`pow-server`)
+
+### Endpoints
+
+| Method & Path | Protection | Purpose |
+|---|---|---|
+| `GET /challenge?scope=/api/protected` | Bounded per-IP rate limit | Issues a server-dictated adaptive challenge bound to `client_ip\|scope`. Rejects any downgrade attempt (`?bits < required`) with `400`. |
+| `POST /solution` | Bounded per-IP rate limit | Verifies a `{ data, value, hash?, scope? }` submission strictly against `client_ip\|scope` and `min_accepted_difficulty`. |
+| `POST /session` | Bounded per-IP rate limit | Exchanges a `/session`-scoped PoW for a stateless signed `HttpOnly; SameSite=Lax` `pow_session` cookie bound to the client IP / `/64`. |
+| `GET /api/protected` | `require_pow` middleware | Strict per-request PoW (ideal for login, registration, search, or expensive APIs). |
+| `GET /api/web` | `require_pow_or_session` middleware | Accepts a valid IP-bound `pow_session` cookie (~50 ns) or a fresh per-request PoW. |
+| `GET /status` | — | Live adaptive difficulty snapshot (`current_bits`, `min_accepted_bits`, `estimated_rps`) and `ReplayGuard` capacity / `replay_live_evictions`. |
+
+### Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `POW_ENV` | `development` | Set to `production` to enforce a ≥ 32-byte `POW_SECRET_KEY` and `Secure` cookies by default. |
+| `POW_SECRET_KEY` | *(ephemeral CSPRNG in dev)* | Secret MAC key (**required**, ≥ 32 bytes when `POW_ENV=production`). |
+| `POW_MAC_ALG` | `blake3` | `blake3`, `hmac-sha512`, or `hmac-sha256`. |
+| `POW_LISTEN_ADDR` | `127.0.0.1:8080` | Bind address (`host:port`). |
+| `POW_BASE_BITS` / `POW_MAX_BITS` | `16` / `22` | Adaptive difficulty bounds (leading zero bits). |
+| `POW_ADAPTIVE_THRESHOLD_RPS` | `25` | Challenge RPS above which difficulty increases (+1 bit per 2× RPS). |
+| `POW_CHALLENGE_BURST` / `POW_CHALLENGE_RPS` | `20` / `5` | Per-IP token-bucket rate limit for `/challenge`, `/solution`, `/session`. |
+| `POW_TIMELIMIT_SECS` | `30` | Challenge validity TTL and adaptive grace window. |
+| `POW_SESSION_TTL_SECS` | `300` | Stateless `pow_session` cookie lifetime. |
+| `POW_REPLAY_PEAK_RPS` | `2000` | Peak valid RPS used to size `ReplayGuard` (`2× peak × TTL`). |
+| `POW_TRUST_PROXY_HEADERS` | `false` | Enable **only** behind a trusted reverse proxy that sets `X-Real-IP` / appends `X-Forwarded-For`. |
+| `POW_COOKIE_SECURE` | `true` in prod, `false` in dev | Adds `; Secure` to `pow_session` cookies. |
+
+## Threat Model & Layered DDoS Defense
+
+Proof-of-Work is an **L7 application-layer barrier**, not a standalone network DDoS shield:
+- Pair `pow-rs` with L3/L4 and edge protections (Cloudflare / DDoS-Guard / XDP / Nginx `limit_req`) to absorb volumetric UDP/SYN/TLS connection floods before traffic reaches the application.
+- For multi-replica deployments without sticky IP routing, implement the [`ReplayStore`](crates/pow-rs/src/replay.rs) trait backed by Redis/Valkey (`SET NX PX`) so spent challenge nonces cannot be replayed across replicas, and monitor `replay_live_evictions` on `/status` for single-node sizing.

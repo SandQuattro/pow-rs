@@ -39,3 +39,10 @@ thread_local! {
 pub fn next_nonce() -> u64 {
     CSPRNG.with(|cell| cell.borrow_mut().next_u64())
 }
+
+/// Generate a cryptographically secure 256-bit secret key directly from the OS CSPRNG.
+pub fn generate_secret_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    OsRng.fill_bytes(&mut key);
+    key
+}
