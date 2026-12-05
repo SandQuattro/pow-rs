@@ -1,8 +1,8 @@
-# pow-rs (v2)
+# pow-rs
 
-Ultra-fast, zero-allocation Anti-DDoS Proof-of-Work library, WebAssembly midstate solver, and Axum HTTP server/middleware in Rust — redesigned from [1905/powjabbar](https://github.com/1905/powjabbar) with major performance and security upgrades.
+Ultra-fast, zero-allocation Anti-DDoS Proof-of-Work library, WebAssembly midstate solver, and Axum HTTP server/middleware in Rust — highly inspired by [1905/powjabbar](https://github.com/1905/powjabbar) with major performance and security upgrades.
 
-## What Was Improved Over Go `powjabbar` v1
+## What Was Improved Over Go `POW` v1
 
 ### Security & Protocol Fixes (v2)
 - **Closes critical difficulty-downgrade bypass:** In Go v1, byte 0 (`difficulty`) was *not* covered by the HMAC, allowing attackers to downgrade difficulty `6` → `0` or `1` without invalidating the signature. In v2, the entire 18-byte header (`version | mac_alg | difficulty_bits | timestamp | nonce`) plus optional request `context` is authenticated.
